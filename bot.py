@@ -3,7 +3,30 @@ bot.py — SMSBower MAX bot (single file, TG numbers only).
 ========================================================
 Everything in ONE file: SMSBower client + Telegram checker +
 JSON store + handlers + webhook server. Only bot.py +
-requirements.txt are needed to run it.
+requirements.txt + countries.json are needed to run it.
+
+v5 (2026-12-05): Checker Keys inside the bot — /admin -> Checker Keys
+lets the admin set the checker auth + API key from Telegram; they are
+stored in data.json only (never in code or git), the key value is never
+shown back, and the bot tries to delete the message that carried it.
+Render env CHECKER_AUTH / CHECKER_API_KEY still wins over the stored
+ones and is the permanent place (a redeploy wipes data.json). The
+checker call itself is unchanged (http://api.agbots.site:8080/check/,
+auth+api_key, status "200", +/bare keys, 3 retries).
+
+v4 (2026-12-05): countries.json — the admin only types a name or a
+short (Bangladesh / BD) and the bot reads the SMSBower ID from the
+file, no API key and no code typing; anything not in the file falls
+back to the live getCountries lookup. Also fixed the REAL getCountries
+response shape: the doc's example uses "eng" for the country name, not
+"name" — the old matcher silently found nothing on the real API shape
+and fell back to asking for the code. The checker matches the proven
+checker call (http://api.agbots.site:8080/check/, auth+api_key,
+status "200", +number/number/bare-digits keys) plus 3 retries; the
+background recolour now waits 30s instead of 15s. NOTE: the checker
+still needs CHECKER_AUTH + CHECKER_API_KEY in Render env — without
+them every check is CHECK_FAILED by design, and Test Checker in
+/admin says so plainly.
 
 v2 (2026-12-05): NO pre-added countries — the store starts EMPTY and
 the admin adds every country (button flow or /addcountry). No country
@@ -276,6 +299,11 @@ STORE = {
     # Prefixes are digit strings WITH the country code, e.g. 57322.
     "prefix_blacklist": [],
     "prefix_whitelist": [],
+    # Checker keys the admin sets inside the bot (/admin -> Checker
+    # Keys). Render env CHECKER_AUTH / CHECKER_API_KEY always wins over
+    # these; they live in data.json only (never in code or git) and
+    # reset on redeploy, like everything else in the store.
+    "checker": {"auth": "", "api_key": ""},
     "settings": {"maintenance": "0", "max_price": "0.145", "operator": "any"},
 }
 
@@ -287,7 +315,7 @@ def _load_store_sync():
             data = json.load(f)
         if isinstance(data, dict):
             for k in ("countries", "users", "activations", "settings",
-                      "prefix_blacklist", "prefix_whitelist"):
+                      "prefix_blacklist", "prefix_whitelist", "checker"):
                 if k in data and isinstance(data[k], type(STORE[k])):
                     STORE[k] = data[k]
             # NOTE: no fallback defaults here on purpose — an empty
@@ -640,8 +668,18 @@ def _checker_url() -> str:
     return url
 
 
+def _checker_auth() -> str:
+    """Checker auth: Render env first, then the keys the admin set
+    inside the bot (/admin -> Checker Keys). Env always wins."""
+    return (CHECKER_AUTH or "").strip() or (STORE.get("checker") or {}).get("auth", "")
+
+
+def _checker_api_key() -> str:
+    return (CHECKER_API_KEY or "").strip() or (STORE.get("checker") or {}).get("api_key", "")
+
+
 def checker_configured() -> bool:
-    return bool(_checker_url()) and bool(CHECKER_API_KEY)
+    return bool(_checker_url()) and bool(_checker_api_key())
 
 
 async def _check_chunk(url: str, auth: str, api_key: str,
@@ -711,7 +749,7 @@ async def check_telegram_numbers(phone_numbers: list) -> dict:
     out: dict = {}
     for i in range(0, len(unique), 10):
         chunk = unique[i:i + 10]
-        out.update(await _check_chunk(url, CHECKER_AUTH, CHECKER_API_KEY, chunk))
+        out.update(await _check_chunk(url, _checker_auth(), _checker_api_key(), chunk))
         await asyncio.sleep(0.1)
     expanded = dict(out)
     for k, v in out.items():
@@ -830,13 +868,14 @@ def admin_inline_menu() -> object:
     b.button(**_inline("Top Countries (TG)", "chart", callback_data="admin_top_countries"))
     b.button(**_inline("Prefixes", "search", callback_data="admin_prefixes"))
     b.button(**_inline("Test Checker", "refresh", callback_data="admin_test_checker"))
+    b.button(**_inline("Checker Keys", "key", callback_data="admin_checker_keys"))
     b.button(**_inline("Stats", "chart", callback_data="admin_stats"))
     b.button(**_inline("Broadcast", "plane", "success", callback_data="admin_broadcast"))
     b.button(**_inline("Ban / Unban", "ban", "danger", callback_data="admin_ban"))
     b.button(**_inline("Buy Config", "settings", callback_data="admin_config"))
     b.button(**_inline("Maintenance", "warn", "danger", callback_data="admin_maintenance"))
     b.button(**_inline("Back", "back", "danger", callback_data="menu_main"))
-    b.adjust(2, 2, 2, 2, 2, 2)
+    b.adjust(2, 2, 2, 2, 2, 2, 1)
     return b.as_markup()
 
 
@@ -1034,6 +1073,8 @@ class BotStates(StatesGroup):
     waiting_for_top_short = State()
     waiting_for_blacklist_prefix = State()
     waiting_for_whitelist_prefix = State()
+    waiting_for_checker_auth = State()
+    waiting_for_checker_key = State()
 
 
 # ---------------------------------------------------------------- access
@@ -1209,7 +1250,9 @@ def parse_top_countries(data) -> list:
 def find_countries_by_name(name: str, data) -> list:
     """Match a country name against a getCountries response.
     Handles {"60": "Bangladesh"} (id->name), {"Bangladesh": 60}
-    (name->id), and [{"country": 60, "name": "Bangladesh"}] lists.
+    (name->id), [{"country": 60, "name": "Bangladesh"}] lists, and the
+    REAL API shape [{"id": 60, "rus": "...", "eng": "Bangladesh",
+    "chn": "..."}] — the doc's example uses "eng", not "name".
     Exact (case-insensitive) matches win; otherwise substring
     matches are returned, in API order."""
     if not name or data is None:
@@ -1225,7 +1268,7 @@ def find_countries_by_name(name: str, data) -> list:
                 pairs.append((int(v), k))
             elif isinstance(v, dict):
                 code = v.get("id") or v.get("country") or v.get("code")
-                nm = v.get("name") or v.get("country_name") or k
+                nm = v.get("name") or v.get("eng") or v.get("country_name") or k
                 if code is not None and nm:
                     try:
                         pairs.append((int(code), str(nm)))
@@ -1235,7 +1278,7 @@ def find_countries_by_name(name: str, data) -> list:
         for item in data:
             if isinstance(item, dict):
                 code = item.get("id") or item.get("country") or item.get("code")
-                nm = item.get("name") or item.get("country_name")
+                nm = item.get("name") or item.get("eng") or item.get("country_name")
                 if code is not None and nm:
                     try:
                         pairs.append((int(code), str(nm)))
@@ -1252,6 +1295,67 @@ def find_countries_by_name(name: str, data) -> list:
             seen.add(c)
             out.append({"code": c, "name": n})
     return out
+
+
+# ---------------------------------------------------------------- country list file
+# countries.json sits next to bot.py: [{name, code, short, aliases}].
+# The admin only ever types a name or a short (Bangladesh / BD) — the
+# bot reads the SMSBower ID from this file first, so adding a country
+# needs no API key and no code typing. Anything NOT in the file falls
+# back to the live getCountries lookup. Add more entries to the file
+# any time (redeploy after editing); codes come from the SMSBower doc
+# + live buys, never guessed.
+COUNTRIES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              "countries.json")
+
+
+def _load_country_file() -> list:
+    """Load countries.json -> [{name, code, short, aliases}]. Empty on
+    a missing/corrupt file — the API lookup then takes over."""
+    try:
+        with open(COUNTRIES_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return []
+    out = []
+    if isinstance(data, list):
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            try:
+                code = int(item.get("code"))
+            except (TypeError, ValueError):
+                continue
+            if not item.get("name"):
+                continue
+            out.append({"name": str(item["name"]), "code": code,
+                        "short": str(item.get("short") or "").upper(),
+                        "aliases": [str(a) for a in (item.get("aliases") or [])]})
+    return out
+
+
+COUNTRY_FILE = _load_country_file()
+
+
+def find_countries_in_file(text: str) -> list:
+    """Match a name OR a short code against countries.json.
+    "BD" -> Bangladesh (60), "UK" -> United Kingdom (16),
+    "Colombia" -> Colombia (33). Exact name/short/alias wins;
+    otherwise substring on the name. Returns [{code, name, short}]."""
+    want = str(text or "").strip().lower()
+    if not want:
+        return []
+    exact, sub = [], []
+    for e in COUNTRY_FILE:
+        keys = {str(e["name"]).strip().lower(), e["short"].strip().lower()}
+        keys |= {str(a).strip().lower() for a in e.get("aliases", [])}
+        keys.discard("")
+        item = {"code": e["code"], "name": e["name"], "short": e["short"]}
+        if want in keys:
+            exact.append(item)
+        elif want in str(e["name"]).strip().lower():
+            sub.append(item)
+    return exact or sub
 
 
 # ---------------------------------------------------------------- deposit
@@ -1333,7 +1437,7 @@ def bulk_report(fresh: int, unfresh: int, unknown: int,
         lines.append("")
         lines.append(f"{E_WARN} <i>Checker not configured — admin must set "
                      "CHECKER_AUTH + CHECKER_API_KEY in Render env, "
-                     "or tap Test Checker in /admin.</i>")
+                     "or tap Checker Keys in /admin.</i>")
     lines.append("")
     lines.append(f"{E_REFRESH} <i>Wrong code? Tap Refresh on the number "
                  "to check for a new one.</i>")
@@ -1525,7 +1629,7 @@ async def background_check_and_update(bot, chat_id: int, message_id: int,
                                       client: SMSBowerClient, user_id: int):
     try:
         check_res = await asyncio.wait_for(
-            check_telegram_numbers([phone]), timeout=15.0)
+            check_telegram_numbers([phone]), timeout=30.0)
     except Exception as e:
         logging.warning(f"Background check error for {phone}: {e}")
         return
@@ -2560,11 +2664,11 @@ async def process_check_numbers(message: Message, state: FSMContext):
     await state.clear()
     async with ChatActionSender.typing(bot=message.bot, chat_id=message.chat.id):
         results = await check_telegram_numbers(numbers)
-    if not CHECKER_API_KEY:
+    if not _checker_api_key():
         await message.answer(
             f"{E_WARN} <b>Checker is not configured on the server.</b>\n"
-            "Admin must set CHECKER_URL / CHECKER_AUTH / CHECKER_API_KEY "
-            "in Render Environment first.",
+            "Admin must set CHECKER_AUTH + CHECKER_API_KEY in Render env, "
+            "or tap Checker Keys in /admin to set them inside the bot.",
             parse_mode="HTML")
         return
     b = InlineKeyboardBuilder()
@@ -2629,9 +2733,9 @@ async def cb_admin_add_country(callback: CallbackQuery, state: FSMContext):
     await state.set_state(BotStates.waiting_for_country_name)
     await callback.message.edit_text(
         f"{header('Add Country', 'tick')}"
-        "Send the <b>country name</b> — I'll look up its SMSBower "
-        "code myself, no code needed.\n"
-        "Example: <code>Bangladesh</code>\n\n"
+        "Send the <b>country name or short name</b> — I'll find its "
+        "SMSBower code myself, no code needed.\n"
+        "Example: <code>Bangladesh</code> or <code>BD</code>\n\n"
         f"{E_WARN} <i>Send /cancel to stop.</i>",
         reply_markup=back_button("admin_panel"), parse_mode="HTML")
 
@@ -2649,9 +2753,13 @@ async def process_country_name(message: Message, state: FSMContext):
 
 
 async def _resolve_country_code(message: Message, state: FSMContext, name: str):
-    """Name-only add: look the SMSBower country code up via getCountries.
-    One match -> continue; several -> pick buttons; none / no key ->
-    fall back to asking for the code by hand."""
+    """Name-only add. Order: (1) countries.json — instant, needs no
+    API key; (2) live getCountries — for names not in the file;
+    (3) manual code entry. One match -> continue; several -> pick
+    buttons; none / no key -> fall back to asking for the code."""
+    matches = find_countries_in_file(name)
+    if matches:
+        return await _handle_country_matches(message, state, name, matches)
     user = get_user(ADMIN_ID)
     api_key = (user or {}).get("api_key") or ""
     if not api_key:
@@ -2674,41 +2782,51 @@ async def _resolve_country_code(message: Message, state: FSMContext, name: str):
     finally:
         await client.close()
     matches = find_countries_by_name(name, data) if data is not None else []
+    if not matches:
+        await state.set_state(BotStates.waiting_for_country_code)
+        return await message.answer(
+            f"{E_TICK} Country: <b>{html.escape(name)}</b>\n\n"
+            "I couldn't find that name in the SMSBower country list — "
+            "check the spelling, or send the <b>SMSBower country code</b> "
+            "yourself (number, e.g. Bangladesh <code>60</code>).",
+            parse_mode="HTML")
+    return await _handle_country_matches(message, state, name, matches)
+
+
+async def _handle_country_matches(message: Message, state: FSMContext,
+                                  name: str, matches: list):
+    """One match -> straight to the flag step; several -> pick buttons.
+    matches are [{code, name, short?}] from the file or the API."""
     if len(matches) == 1:
-        code = matches[0]["code"]
+        m = matches[0]
+        code = m["code"]
         if find_country(code):
             await state.clear()
             return await message.answer(
-                f"Country <b>{html.escape(name)}</b> (code <code>{code}</code>) "
+                f"Country <b>{html.escape(m['name'])}</b> (code <code>{code}</code>) "
                 "is already added.", parse_mode="HTML")
         await state.update_data(country_code=code)
-        return await _after_country_code(message, state, name, code)
-    if len(matches) > 1:
-        b = InlineKeyboardBuilder()
-        for m in matches[:10]:
-            b.button(**_inline(f"{m['name']} ({m['code']})", "box",
-                               callback_data=f"pickcountry_{m['code']}"))
-        b.button(**_inline("Back", "back", "danger", callback_data="admin_panel"))
-        b.adjust(1)
-        await state.update_data(country_matches=[
-            {"code": m["code"], "name": m["name"]} for m in matches])
-        await state.set_state(BotStates.waiting_for_country_pick)
-        return await message.answer(
-            f"Found <b>{len(matches)}</b> matches for <b>{html.escape(name)}</b> — pick one:",
-            reply_markup=b.as_markup(), parse_mode="HTML")
-    await state.set_state(BotStates.waiting_for_country_code)
-    await message.answer(
-        f"{E_TICK} Country: <b>{html.escape(name)}</b>\n\n"
-        "I couldn't find that name in the SMSBower country list — "
-        "check the spelling, or send the <b>SMSBower country code</b> "
-        "yourself (number, e.g. Bangladesh <code>60</code>).",
-        parse_mode="HTML")
+        return await _after_country_code(message, state, m["name"], code,
+                                         short=m.get("short", ""))
+    b = InlineKeyboardBuilder()
+    for m in matches[:10]:
+        b.button(**_inline(f"{m['name']} ({m['code']})", "box",
+                           callback_data=f"pickcountry_{m['code']}"))
+    b.button(**_inline("Back", "back", "danger", callback_data="admin_panel"))
+    b.adjust(1)
+    await state.update_data(country_matches=[
+        {"code": m["code"], "name": m["name"],
+         "short": m.get("short", "")} for m in matches])
+    await state.set_state(BotStates.waiting_for_country_pick)
+    return await message.answer(
+        f"Found <b>{len(matches)}</b> matches for <b>{html.escape(name)}</b> — pick one:",
+        reply_markup=b.as_markup(), parse_mode="HTML")
 
 
 async def _after_country_code(message: Message, state: FSMContext,
-                              name: str, code: int):
+                              name: str, code: int, short: str = ""):
     """The code is known — sort the short name, then go to the flag step."""
-    short = NAME_TO_ISO.get(str(name).strip().lower(), "")
+    short = short or NAME_TO_ISO.get(str(name).strip().lower(), "")
     if short:
         await state.update_data(country_short=short)
         await state.set_state(BotStates.waiting_for_country_flag)
@@ -2747,10 +2865,12 @@ async def cb_pick_country(callback: CallbackQuery, state: FSMContext):
         await state.clear()
         return await callback.message.answer("Start Add Country again.")
     # Short code comes from the PICKED country's name, not the search text.
+    short = ""
     for m in (data.get("country_matches") or []):
         try:
             if int(m.get("code", -1)) == code:
                 name = str(m.get("name") or name)
+                short = str(m.get("short") or "")
                 break
         except (TypeError, ValueError):
             continue
@@ -2759,7 +2879,7 @@ async def cb_pick_country(callback: CallbackQuery, state: FSMContext):
         return await callback.message.answer(
             f"Code <code>{code}</code> already exists.", parse_mode="HTML")
     await state.update_data(country_code=code)
-    await _after_country_code(callback.message, state, name, code)
+    await _after_country_code(callback.message, state, name, code, short=short)
 
 
 @router.message(BotStates.waiting_for_country_code)
@@ -3194,18 +3314,146 @@ async def cb_rm_white(callback: CallbackQuery):
     await _show_prefixes(callback)
 
 
+# --- Checker Keys: set the checker auth + API key inside the bot ---
+# The keys are stored in data.json only (Render disk, never in code
+# or git) and the key value is NEVER shown back. Render env vars
+# always win over the stored ones. A redeploy wipes data.json, so
+# for a permanent setup use Render env; this is the quick way.
+def checker_keys_text() -> str:
+    stored = STORE.get("checker") or {}
+    from_env = bool((CHECKER_API_KEY or "").strip())
+    auth_ok = bool(_checker_auth())
+    key_ok = bool(_checker_api_key())
+    source = "Render env" if from_env else ("Bot (stored)" if key_ok else "Not set")
+    return (
+        f"{header('Checker Keys', 'key')}"
+        f"URL: <code>{html.escape(_checker_url() or '—')}</code>\n"
+        f"Auth: {'✅ set' if auth_ok else '❌ not set'}\n"
+        f"API Key: {'✅ set' if key_ok else '❌ not set'}\n"
+        f"Source: <b>{source}</b>\n\n"
+        f"{E_BOX} <i>Keys live on the server only — the API key is "
+        "never shown here. Redeploy wipes them; Render env is the "
+        "permanent place. Tap Test Checker after setting them.</i>")
+
+
+def checker_keys_menu() -> object:
+    b = InlineKeyboardBuilder()
+    b.button(**_inline("Set Auth", "key", callback_data="checker_set_auth"))
+    b.button(**_inline("Set API Key", "key", "success", callback_data="checker_set_key"))
+    b.button(**_inline("Test Checker", "refresh", callback_data="admin_test_checker"))
+    b.button(**_inline("Clear Keys", "trash", "danger", callback_data="checker_clear"))
+    b.button(**_inline("Back", "back", "danger", callback_data="admin_panel"))
+    b.adjust(2, 2, 1)
+    return b.as_markup()
+
+
+async def _show_checker_keys(target):
+    await target.answer(checker_keys_text(), reply_markup=checker_keys_menu(),
+                        parse_mode="HTML")
+
+
+@router.callback_query(F.data == "admin_checker_keys")
+async def cb_admin_checker_keys(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        return await callback.answer("Unauthorized", show_alert=True)
+    await callback.answer()
+    try:
+        await callback.message.edit_text(
+            checker_keys_text(), reply_markup=checker_keys_menu(), parse_mode="HTML")
+    except Exception:
+        await _show_checker_keys(callback.message)
+
+
+@router.callback_query(F.data == "checker_set_auth")
+async def cb_checker_set_auth(callback: CallbackQuery, state: FSMContext):
+    if callback.from_user.id != ADMIN_ID:
+        return await callback.answer("Unauthorized", show_alert=True)
+    await callback.answer()
+    await state.set_state(BotStates.waiting_for_checker_auth)
+    await callback.message.answer(
+        f"{header('Set Checker Auth', 'key')}"
+        "Send the checker <b>Auth / service username</b> (e.g. the "
+        "username from your checker account).\n\n"
+        f"{E_WARN} <i>Send /cancel to stop.</i>",
+        parse_mode="HTML")
+
+
+@router.callback_query(F.data == "checker_set_key")
+async def cb_checker_set_key(callback: CallbackQuery, state: FSMContext):
+    if callback.from_user.id != ADMIN_ID:
+        return await callback.answer("Unauthorized", show_alert=True)
+    await callback.answer()
+    await state.set_state(BotStates.waiting_for_checker_key)
+    await callback.message.answer(
+        f"{header('Set Checker API Key', 'key')}"
+        "Send the checker <b>API key</b>.\n\n"
+        f"{E_BOX} <i>It is stored on the server only and never shown "
+        "again — I will try to delete your message after saving it. "
+        "Send /cancel to stop.</i>",
+        parse_mode="HTML")
+
+
+@router.callback_query(F.data == "checker_clear")
+async def cb_checker_clear(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        return await callback.answer("Unauthorized", show_alert=True)
+    STORE["checker"] = {"auth": "", "api_key": ""}
+    await save_store()
+    await callback.answer("Stored checker keys cleared.")
+    try:
+        await callback.message.edit_text(
+            checker_keys_text(), reply_markup=checker_keys_menu(), parse_mode="HTML")
+    except Exception:
+        pass
+
+
+@router.message(BotStates.waiting_for_checker_auth)
+async def process_checker_auth(message: Message, state: FSMContext):
+    text = (message.text or "").strip()
+    if text in MENU_BUTTONS or text == "/cancel":
+        await state.clear()
+        return await message.answer("Cancelled.")
+    if len(text) < 2 or len(text) > 64 or " " in text:
+        return await message.answer("Auth must be one word, 2–64 characters. Try again.")
+    STORE.setdefault("checker", {"auth": "", "api_key": ""})["auth"] = text
+    await save_store()
+    await state.clear()
+    await message.answer(f"{E_TICK} Checker auth saved.", parse_mode="HTML")
+    await _show_checker_keys(message)
+
+
+@router.message(BotStates.waiting_for_checker_key)
+async def process_checker_key(message: Message, state: FSMContext):
+    text = (message.text or "").strip()
+    if text in MENU_BUTTONS or text == "/cancel":
+        await state.clear()
+        return await message.answer("Cancelled.")
+    if len(text) < 8 or len(text) > 128 or " " in text:
+        return await message.answer("API key must be one word, 8–128 characters. Try again.")
+    STORE.setdefault("checker", {"auth": "", "api_key": ""})["api_key"] = text
+    await save_store()
+    await state.clear()
+    try:
+        await message.delete()
+    except Exception:
+        pass
+    await message.answer(f"{E_TICK} Checker API key saved.", parse_mode="HTML")
+    await _show_checker_keys(message)
+
+
 @router.callback_query(F.data == "admin_test_checker")
 async def cb_admin_test_checker(callback: CallbackQuery):
     if callback.from_user.id != ADMIN_ID:
         return await callback.answer("Unauthorized", show_alert=True)
     await callback.answer("Testing checker...")
     url = _checker_url()
-    if not CHECKER_API_KEY:
+    if not _checker_api_key():
         return await callback.message.answer(
             f"{E_WARN} <b>Checker not configured.</b>\n\n"
             "Set <code>CHECKER_AUTH</code> + <code>CHECKER_API_KEY</code> "
             "in the Render env (CHECKER_URL is optional — the default is "
-            "<code>http://api.agbots.site:8080/check/</code>).\n"
+            "<code>http://api.agbots.site:8080/check/</code>), or tap "
+            "<b>Checker Keys</b> in /admin to set them inside the bot.\n"
             f"Current URL: <code>{html.escape(url or '—')}</code>",
             parse_mode="HTML")
     res = await check_telegram_numbers(["+8801700000000"])
