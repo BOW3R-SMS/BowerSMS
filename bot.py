@@ -5,6 +5,35 @@ Everything in ONE file: SMSBower client + Telegram checker +
 JSON store + handlers + webhook server. Only bot.py +
 requirements.txt + countries.json are needed to run it.
 
+v7 (2026-12-05): Prefixes combo screen rebuilt. The /admin ->
+Prefixes screen now shows BOTH systems on one screen (bad-prefix
+instant return + keep-only) with their lists, counts and ON/OFF
+status, all on inline buttons: Add Bad, Add Keep-Only, Test a
+Number, per-prefix X remove, Clear Bad / Clear Keep-Only. The add
+flow is smart: a prefix that doesn't start with any country dial
+code (e.g. "322" instead of "57322") can never match a number, so
+the bot warns and offers the fixed versions built from the admin's
+added countries' dial codes (countries.json now carries "dial" for
+all 202 countries). Test a Number tells the admin exactly what the
+bot would do with any number (keep / return + why) before buying.
+Root causes of "prefix doesn't work" found by a real-dispatch test
+(test_prefix_dispatch.py feeds real Updates through a Dispatcher):
+the v3 buttons themselves were fine — the usual causes are (1) a
+prefix typed without the country code at the front, and (2) a
+redeploy wiping data.json, which also wipes the prefix lists.
+The combo screen now says both plainly.
+
+v6 (2026-12-05): countries.json now carries ALL 202 countries
+(built from SMSBower's own public page smsbower.app/countries,
+whose embedded data has each country's "activate_org_code" — the
+same number getNumber takes; spot-checked against the API doc:
+Bangladesh 60, India 22, Bermuda 1003, Colombia 33). Name
+clean-ups: "Viet nam"->Vietnam, "Lao People`s"->Laos, "Cote
+d`Ivoire Ivory Coast"->Ivory Coast, "Korea"->South Korea,
+"United States (virtual)"->USA Virtual (short US, not the site's
+made-up "UV"); Gibraltar short GI, Niue NU. Russia (code 0) is NOT
+on the site page any more but stays in the file from the API doc.
+
 v5 (2026-12-05): Checker Keys inside the bot — /admin -> Checker Keys
 lets the admin set the checker auth + API key from Telegram; they are
 stored in data.json only (never in code or git), the key value is never
@@ -1073,6 +1102,7 @@ class BotStates(StatesGroup):
     waiting_for_top_short = State()
     waiting_for_blacklist_prefix = State()
     waiting_for_whitelist_prefix = State()
+    waiting_for_prefix_test = State()
     waiting_for_checker_auth = State()
     waiting_for_checker_key = State()
 
@@ -1302,16 +1332,21 @@ def find_countries_by_name(name: str, data) -> list:
 # The admin only ever types a name or a short (Bangladesh / BD) — the
 # bot reads the SMSBower ID from this file first, so adding a country
 # needs no API key and no code typing. Anything NOT in the file falls
-# back to the live getCountries lookup. Add more entries to the file
-# any time (redeploy after editing); codes come from the SMSBower doc
-# + live buys, never guessed.
+# back to the live getCountries lookup. The list (202 countries) was
+# taken from SMSBower's own public page (smsbower.app/countries),
+# whose data carries each country's "activate_org_code" — the same
+# number getNumber takes; spot-checked against the API doc
+# (Bangladesh 60, India 22, Bermuda 1003, Colombia 33) and the live
+# buys. Russia (code 0) is NOT on that page any more but is still in
+# the API doc, so it stays. Add more entries any time (redeploy
+# after editing); codes are never guessed.
 COUNTRIES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                               "countries.json")
 
 
 def _load_country_file() -> list:
-    """Load countries.json -> [{name, code, short, aliases}]. Empty on
-    a missing/corrupt file — the API lookup then takes over."""
+    """Load countries.json -> [{name, code, short, dial, aliases}].
+    Empty on a missing/corrupt file — the API lookup then takes over."""
     try:
         with open(COUNTRIES_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
@@ -1330,6 +1365,8 @@ def _load_country_file() -> list:
                 continue
             out.append({"name": str(item["name"]), "code": code,
                         "short": str(item.get("short") or "").upper(),
+                        "dial": re.sub(r"[^\d]", "",
+                                       str(item.get("dial") or "")),
                         "aliases": [str(a) for a in (item.get("aliases") or [])]})
     return out
 
@@ -3167,18 +3204,50 @@ async def process_top_short(message: Message, state: FSMContext):
 #  * Keep-only prefix (whitelist): when non-empty, ONLY numbers
 #    starting with one of these are kept — the rest are cancelled
 #    the same way. Blacklist wins if a number matches both.
+def _dial_codes() -> list:
+    """All dialling codes from countries.json (57, 880, 1, 44, ...)."""
+    return [e["dial"] for e in COUNTRY_FILE if e.get("dial")]
+
+
+def _relevant_dial_codes() -> list:
+    """Dial codes of the admin's ADDED countries (57, 880, ...).
+    If no country is added yet, all dial codes from countries.json —
+    a prefix is judged against the countries he actually buys from."""
+    dials = [_dial_for_country(int(c.get("code", -1)))
+             for c in STORE.get("countries", [])]
+    dials = [d for d in dials if d]
+    return dials or _dial_codes()
+
+
+def _prefix_starts_with_dial(pp: str) -> bool:
+    """True if the prefix begins with a real country dial code.
+    A bought number always starts with its country's dial code, so
+    a prefix that doesn't start with one can never match anything."""
+    return any(pp.startswith(d) for d in _relevant_dial_codes() if d)
+
+
+def _dial_for_country(code: int) -> str:
+    for e in COUNTRY_FILE:
+        if e["code"] == code and e.get("dial"):
+            return e["dial"]
+    return ""
+
+
 def prefixes_text() -> str:
+    """The combo screen: both prefix systems + their lists."""
     bl = STORE.get("prefix_blacklist", [])
     wl = STORE.get("prefix_whitelist", [])
     lines = [f"{header('Prefixes', 'search')}"]
-    lines.append("<b>Bad prefixes (instant return):</b>")
+    lines.append(f"<b>🚫 Bad prefixes</b> — instant return: "
+                 f"<b>{len(bl)}</b> {'🟢 ON' if bl else '⚪ off'}")
     if bl:
         for p in bl:
             lines.append(f"  🚫 <code>{html.escape(norm_prefix(p))}</code>")
     else:
         lines.append("  <i>none — nothing is returned for its prefix</i>")
     lines.append("")
-    lines.append("<b>Keep-only prefixes:</b>")
+    lines.append(f"<b>✅ Keep-only prefixes</b> — ONLY these are kept: "
+                 f"<b>{len(wl)}</b> {'🟢 ON' if wl else '⚪ off'}")
     if wl:
         for p in wl:
             lines.append(f"  ✅ <code>{html.escape(norm_prefix(p))}</code>")
@@ -3189,8 +3258,14 @@ def prefixes_text() -> str:
                  "it is bought and the bot buys another one instead. "
                  "When keep-only is on, ONLY those prefixes are kept — "
                  "the rest are cancelled the same way. Prefix = digits "
-                 "WITH the country code, e.g. <code>57322</code>. "
-                 "Blacklist wins if a number matches both.</i>")
+                 "WITH the country code, e.g. <code>57322</code> — a "
+                 "number always starts with its country code. "
+                 "Blacklist wins if a number matches both. "
+                 "Tap 🔍 Test a Number to check any number before "
+                 "buying.</i>")
+    lines.append(f"{E_WARN} <i>Prefixes live in the bot's data file — "
+                 "a redeploy wipes them, so re-add them after an "
+                 "update.</i>")
     return "\n".join(lines)
 
 
@@ -3200,6 +3275,8 @@ def prefixes_menu() -> object:
                        callback_data="prefix_add_black"))
     b.button(**_inline("＋ Add Keep-Only Prefix", "tick", "success",
                        callback_data="prefix_add_white"))
+    b.button(**_inline("🔍 Test a Number", "search", "primary",
+                       callback_data="prefix_test"))
     for p in STORE.get("prefix_blacklist", []):
         pp = norm_prefix(p)
         b.button(**_inline(f"✕ Bad {pp}", "trash", "danger",
@@ -3208,8 +3285,14 @@ def prefixes_menu() -> object:
         pp = norm_prefix(p)
         b.button(**_inline(f"✕ Keep {pp}", "trash", "danger",
                            callback_data=f"rmwhite_{pp}"))
+    if STORE.get("prefix_blacklist"):
+        b.button(**_inline("Clear Bad", "trash", "danger",
+                           callback_data="prefix_clear_black"))
+    if STORE.get("prefix_whitelist"):
+        b.button(**_inline("Clear Keep-Only", "trash", "danger",
+                           callback_data="prefix_clear_white"))
     b.button(**_inline("Back", "back", "danger", callback_data="admin_panel"))
-    b.adjust(2, 1)
+    b.adjust(2)
     return b.as_markup()
 
 
@@ -3257,7 +3340,38 @@ async def cb_prefix_add_white(callback: CallbackQuery, state: FSMContext):
         f"{E_WARN} <i>Send /cancel to stop.</i>", parse_mode="HTML")
 
 
-async def _process_prefix_add(message: Message, state: FSMContext, key: str):
+async def _add_prefix_to_list(key: str, pp: str) -> bool:
+    """Append pp to the list (no duplicates). True if added."""
+    lst = STORE.setdefault(key, [])
+    if pp in [norm_prefix(p) for p in lst]:
+        return False
+    lst.append(pp)
+    await save_store()
+    return True
+
+
+def _prefix_warn_menu(kind: str, pp: str) -> object:
+    """The smart-add warning: the prefix can't match any number,
+    so offer the same prefix WITH each added country's dial code."""
+    b = InlineKeyboardBuilder()
+    seen = []
+    for c in STORE.get("countries", []):
+        dial = _dial_for_country(int(c.get("code", -1)))
+        if dial and dial + pp not in seen:
+            seen.append(dial + pp)
+    for sugg in seen[:4]:
+        b.button(**_inline(f"Use {sugg}", "tick", "success",
+                           callback_data=f"prefix_fix_{kind}_{sugg}"))
+    b.button(**_inline(f"Add {pp} as-is", "warn", "danger",
+                       callback_data=f"prefix_keep_{kind}_{pp}"))
+    b.button(**_inline("Cancel", "back", "danger",
+                       callback_data="admin_prefixes"))
+    b.adjust(1)
+    return b.as_markup()
+
+
+async def _process_prefix_add(message: Message, state: FSMContext,
+                              key: str, kind: str):
     text = (message.text or "").strip()
     if text in MENU_BUTTONS or text == "/cancel":
         await state.clear()
@@ -3272,8 +3386,22 @@ async def _process_prefix_add(message: Message, state: FSMContext, key: str):
         return await message.answer(
             f"Prefix <code>{pp}</code> is already in the list.",
             parse_mode="HTML")
-    lst.append(pp)
-    await save_store()
+    if not _prefix_starts_with_dial(pp):
+        # Smart warning: numbers start with a country code, so this
+        # prefix can never match — offer the fixed versions instead.
+        # The state stays open, so typing another prefix just retries.
+        dials = _relevant_dial_codes()
+        dial_hint = (f"your countries' codes ({', '.join(dials[:6])})"
+                     if STORE.get("countries") else "any country code")
+        return await message.answer(
+            f"{E_WARN} <b>Prefix <code>{pp}</code> doesn't start with "
+            f"{dial_hint}.</b>\nA bought number always starts "
+            "with its country code (57 for Colombia, 880 for "
+            "Bangladesh), so this prefix would never match a number "
+            "and the filter would look dead. Did you mean one of "
+            "these?",
+            reply_markup=_prefix_warn_menu(kind, pp), parse_mode="HTML")
+    await _add_prefix_to_list(key, pp)
     await state.clear()
     await message.answer(
         f"{E_TICK} Prefix <code>{pp}</code> added.\n\n" + prefixes_text(),
@@ -3282,12 +3410,38 @@ async def _process_prefix_add(message: Message, state: FSMContext, key: str):
 
 @router.message(BotStates.waiting_for_blacklist_prefix)
 async def process_blacklist_prefix(message: Message, state: FSMContext):
-    await _process_prefix_add(message, state, "prefix_blacklist")
+    await _process_prefix_add(message, state, "prefix_blacklist", "black")
 
 
 @router.message(BotStates.waiting_for_whitelist_prefix)
 async def process_whitelist_prefix(message: Message, state: FSMContext):
-    await _process_prefix_add(message, state, "prefix_whitelist")
+    await _process_prefix_add(message, state, "prefix_whitelist", "white")
+
+
+@router.callback_query(F.data.startswith("prefix_fix_"))
+async def cb_prefix_fix(callback: CallbackQuery, state: FSMContext):
+    if callback.from_user.id != ADMIN_ID:
+        return await callback.answer("Unauthorized", show_alert=True)
+    parts = callback.data.split("_")
+    kind, pp = parts[2], norm_prefix(parts[3])
+    key = "prefix_blacklist" if kind == "black" else "prefix_whitelist"
+    added = await _add_prefix_to_list(key, pp)
+    await state.clear()
+    await callback.answer("Added." if added else "Already in the list.")
+    await _show_prefixes(callback)
+
+
+@router.callback_query(F.data.startswith("prefix_keep_"))
+async def cb_prefix_keep(callback: CallbackQuery, state: FSMContext):
+    if callback.from_user.id != ADMIN_ID:
+        return await callback.answer("Unauthorized", show_alert=True)
+    parts = callback.data.split("_")
+    kind, pp = parts[2], norm_prefix(parts[3])
+    key = "prefix_blacklist" if kind == "black" else "prefix_whitelist"
+    added = await _add_prefix_to_list(key, pp)
+    await state.clear()
+    await callback.answer("Added." if added else "Already in the list.")
+    await _show_prefixes(callback)
 
 
 @router.callback_query(F.data.startswith("rmblack_"))
@@ -3312,6 +3466,72 @@ async def cb_rm_white(callback: CallbackQuery):
     await save_store()
     await callback.answer("Removed.")
     await _show_prefixes(callback)
+
+
+@router.callback_query(F.data == "prefix_clear_black")
+async def cb_prefix_clear_black(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        return await callback.answer("Unauthorized", show_alert=True)
+    STORE["prefix_blacklist"] = []
+    await save_store()
+    await callback.answer("Bad prefixes cleared.")
+    await _show_prefixes(callback)
+
+
+@router.callback_query(F.data == "prefix_clear_white")
+async def cb_prefix_clear_white(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        return await callback.answer("Unauthorized", show_alert=True)
+    STORE["prefix_whitelist"] = []
+    await save_store()
+    await callback.answer("Keep-only prefixes cleared.")
+    await _show_prefixes(callback)
+
+
+@router.callback_query(F.data == "prefix_test")
+async def cb_prefix_test(callback: CallbackQuery, state: FSMContext):
+    if callback.from_user.id != ADMIN_ID:
+        return await callback.answer("Unauthorized", show_alert=True)
+    await callback.answer()
+    await state.set_state(BotStates.waiting_for_prefix_test)
+    await callback.message.answer(
+        "Send a phone number to test (e.g. "
+        "<code>+573228308049</code>).\nI'll tell you exactly what "
+        "the bot would do with it — keep it or return it instantly, "
+        "and why.\n\n"
+        f"{E_WARN} <i>Send /cancel to stop.</i>", parse_mode="HTML")
+
+
+@router.message(BotStates.waiting_for_prefix_test)
+async def process_prefix_test(message: Message, state: FSMContext):
+    text = (message.text or "").strip()
+    if text in MENU_BUTTONS or text == "/cancel":
+        await state.clear()
+        return await message.answer("Cancelled.")
+    digits = norm_prefix(text)
+    if len(digits) < 5:
+        return await message.answer(
+            "Send a full number, e.g. <code>+573228308049</code>.")
+    decision, matched = prefix_decision(digits)
+    if decision == "blacklist":
+        verdict = (f"🚫 <b>Would be RETURNED instantly</b>\n"
+                   f"<code>+{digits}</code> matches bad prefix "
+                   f"<code>{matched}</code> — the bot would cancel it "
+                   "and buy another one.")
+    elif decision == "whitelist":
+        wl = ", ".join(f"<code>{norm_prefix(p)}</code>"
+                       for p in STORE.get("prefix_whitelist", []))
+        verdict = (f"🚫 <b>Would be RETURNED instantly</b>\n"
+                   f"<code>+{digits}</code> doesn't match any "
+                   f"keep-only prefix ({wl}) — keep-only is on, so "
+                   "only those are kept.")
+    else:
+        verdict = (f"✅ <b>Would be KEPT</b>\n"
+                   f"<code>+{digits}</code> — no prefix rule matches "
+                   "it, so the bot would send it to the buyer.")
+    await state.clear()
+    await message.answer(verdict + "\n\n" + prefixes_text(),
+                         reply_markup=prefixes_menu(), parse_mode="HTML")
 
 
 # --- Checker Keys: set the checker auth + API key inside the bot ---
