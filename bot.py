@@ -16,6 +16,19 @@ deposit, checker and active numbers live inside Profile). /admin
 opens the Admin Panel. Admin Panel has Top Countries (TG) — live
 getTopCountriesByService with one-tap add.
 
+v3 (2026-12-05): checker FIXED — the API serves plain HTTP on :8080
+(no TLS), so the old https:// default failed every call with an SSL
+error and every number came back Check Failed; default is now http://
+and a mis-set https env URL is auto-fixed. Parsing now checks the
+API's "status":"200" and tries +number / number / bare-digits keys,
+with 3 retries per chunk. No price line on the quantity screen
+anymore (the real rate is on the number card). Add country by NAME
+only — the code is looked up from getCountries (pick buttons if
+several match). Prefix filters in /admin -> Prefixes: bad prefixes
+are cancelled instantly (setStatus 8) and replaced; keep-only
+prefixes keep ONLY those numbers. The diamond emoji is gone
+everywhere — Buy buttons use the coin icon now.
+
 SMSBower API (doc: https://smsbower.app/api/?page=client, read 2026-12-05):
   Legacy stubs: GET https://smsbower.page/stubs/handler_api.php
     ?api_key=...&action=getBalance            -> "ACCESS_BALANCE:100.5"
@@ -105,7 +118,7 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ADMIN_ID = int(os.getenv("ADMIN_ID", "7266067201"))
 OTP_LOG_GROUP_ID = int(os.getenv("OTP_LOG_GROUP_ID", "0") or "0")
 PORT = int(os.getenv("PORT", "8080"))
-CHECKER_URL = os.getenv("CHECKER_URL", "https://api.agbots.site:8080/check/")
+CHECKER_URL = os.getenv("CHECKER_URL", "http://api.agbots.site:8080/check/")
 CHECKER_AUTH = os.getenv("CHECKER_AUTH", "")
 CHECKER_API_KEY = os.getenv("CHECKER_API_KEY", "")
 
@@ -128,6 +141,7 @@ FRIENDLY_ERRORS = {
     "NO_ACTIVATION": "Activation not found — it may have expired.",
     "EARLY_CANCEL_DENIED": "Cannot cancel within the first 2 minutes.",
     "BANNED": "This SMSBower account is banned.",
+    "PREFIX_REJECTED": "Number prefix filtered — no matching numbers right now.",
 }
 
 # ------------------------------------------------------- premium emoji IDs
@@ -149,7 +163,7 @@ EMOJI_IDS = {
     "warn": "5258474669769497337", "card": "5258260149037965799",
     "box": "5199749070830197566", "plane": "5445284980978621387",
     "back": "5877536313623711363", "home": "5807868868886009920",
-    "diamond": "5471952986970267163", "refresh": "5260687119092817530",
+    "refresh": "5260687119092817530",
     "trash": "5258130763148172425", "settings": "5258420634785947640",
     "sparkles": "5472164874886846699", "coin": "5379600444098093058",
     "fire": "5420315771991497307", "star": "5435957248314579621",
@@ -164,7 +178,7 @@ _FALLBACK = {
     "chart": "📊", "tick": "✅", "cross": "❌", "warn": "⚠️",
     "card": "💳", "box": "🎁", "key": "🔑", "lock": "🔒",
     "ban": "🚫", "plane": "🚀", "siren": "🚨", "back": "⬅️",
-    "home": "🏠", "diamond": "💎", "refresh": "🔄", "trash": "🗑️",
+    "home": "🏠", "refresh": "🔄", "trash": "🗑️",
     "settings": "⚙️", "sparkles": "✨", "coin": "🪙", "fire": "🔥",
     "star": "⭐️", "trophy": "🏆", "celebration": "🎉",
     "crown": "👑", "energy": "⚡️", "search": "🔍",
@@ -179,7 +193,7 @@ E_USER, E_ID, E_FLAG, E_CLOCK = tg("user"), tg("id"), tg("flag"), tg("clock")
 E_CHART, E_TICK, E_CROSS, E_WARN = tg("chart"), tg("tick"), tg("cross"), tg("warn")
 E_CARD, E_BOX, E_KEY, E_LOCK = tg("card"), tg("box"), tg("key"), tg("lock")
 E_BAN, E_PLANE, E_SIREN, E_BACK = tg("ban"), tg("plane"), tg("siren"), tg("back")
-E_HOME, E_DIAMOND, E_REFRESH = tg("home"), tg("diamond"), tg("refresh")
+E_HOME, E_REFRESH = tg("home"), tg("refresh")
 E_TRASH, E_SETTINGS, E_SPARK = tg("trash"), tg("settings"), tg("sparkles")
 E_COIN, E_FIRE, E_STAR = tg("coin"), tg("fire"), tg("star")
 E_TROPHY, E_CELEB, E_CROWN = tg("trophy"), tg("celebration"), tg("crown")
@@ -254,6 +268,14 @@ STORE = {
     "countries": [],
     "users": {},
     "activations": {},
+    # Prefix filters (admin sets them in /admin -> Prefixes):
+    #  blacklist — a number starting with one of these is cancelled
+    #    instantly (setStatus 8) and replaced;
+    #  whitelist — when non-empty, ONLY numbers starting with one of
+    #    these are kept; everything else is cancelled instantly.
+    # Prefixes are digit strings WITH the country code, e.g. 57322.
+    "prefix_blacklist": [],
+    "prefix_whitelist": [],
     "settings": {"maintenance": "0", "max_price": "0.145", "operator": "any"},
 }
 
@@ -264,7 +286,8 @@ def _load_store_sync():
         with open(DATA_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
         if isinstance(data, dict):
-            for k in ("countries", "users", "activations", "settings"):
+            for k in ("countries", "users", "activations", "settings",
+                      "prefix_blacklist", "prefix_whitelist"):
                 if k in data and isinstance(data[k], type(STORE[k])):
                     STORE[k] = data[k]
             # NOTE: no fallback defaults here on purpose — an empty
@@ -300,6 +323,28 @@ def find_country(code) -> dict | None:
         if int(c.get("code", -1)) == code:
             return c
     return None
+
+
+def norm_prefix(raw) -> str:
+    """A prefix as digits only ('+57 322' -> '57322')."""
+    return re.sub(r"[^\d]", "", str(raw or ""))
+
+
+def prefix_decision(phone: str) -> tuple[str, str | None]:
+    """Decide what to do with a freshly bought number.
+    Returns ("ok", None) | ("blacklist", matched) | ("whitelist", None).
+    Blacklist wins over whitelist. A prefix matches the START of the
+    phone's digits (country code included, e.g. 57322)."""
+    digits = norm_prefix(phone)
+    for p in STORE.get("prefix_blacklist", []):
+        pp = norm_prefix(p)
+        if pp and digits.startswith(pp):
+            return "blacklist", pp
+    wl = [norm_prefix(p) for p in STORE.get("prefix_whitelist", [])]
+    wl = [p for p in wl if p]
+    if wl and not any(digits.startswith(p) for p in wl):
+        return "whitelist", None
+    return "ok", None
 
 
 def get_setting(key: str, default: str = "") -> str:
@@ -584,8 +629,69 @@ class SMSBowerClient:
 
 
 # ------------------------------------------------------- Telegram checker
+def _checker_url() -> str:
+    """Checker endpoint. The API serves plain HTTP on :8080 — it has
+    NO TLS there, so an https:// URL fails every call with an SSL
+    error and every number comes back Check Failed. Fix a mis-set
+    env URL silently instead of failing forever."""
+    url = (CHECKER_URL or "").strip()
+    if url.startswith("https://api.agbots.site:8080"):
+        return "http://" + url[len("https://"):]
+    return url
+
+
+def checker_configured() -> bool:
+    return bool(_checker_url()) and bool(CHECKER_API_KEY)
+
+
+async def _check_chunk(url: str, auth: str, api_key: str,
+                       chunk: list) -> dict:
+    """One chunk (<=10 numbers), up to 3 tries. Returns {number: raw}.
+    The API answers {"status": "200", "result_obj": {"+880..": "Fresh"}}
+    — keys may come with or without '+', so all three forms are tried."""
+    last_err = ""
+    for attempt in range(3):
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=25)) as s:
+                async with s.post(
+                    url,
+                    json={"auth": auth, "api_key": api_key,
+                          "phone_numbers": chunk},
+                    headers={"Content-Type": "application/json"},
+                ) as resp:
+                    if resp.status != 200:
+                        last_err = f"HTTP_{resp.status}"
+                        continue
+                    data = await resp.json(content_type=None)
+            if str(data.get("status")) != "200":
+                last_err = f"API_STATUS_{data.get('status')}"
+                continue
+            res_obj = data.get("result_obj") or data.get("result") or {}
+            if isinstance(res_obj, list):
+                res_obj = {str(x.get("phone", "")): x.get("status", "")
+                           for x in res_obj if isinstance(x, dict)}
+            out = {}
+            for num in chunk:
+                raw = res_obj.get(num)
+                if raw is None:
+                    raw = res_obj.get(num.lstrip("+"))
+                if raw is None:
+                    raw = res_obj.get(re.sub(r"[^\d]", "", num))
+                out[num] = raw if raw is not None else "CHECK_FAILED"
+            return out
+        except Exception as e:
+            last_err = type(e).__name__
+            logging.warning(f"checker chunk attempt {attempt + 1}/3 failed: {e}")
+            await asyncio.sleep(0.5 * (attempt + 1))
+    logging.warning(f"checker chunk failed after 3 attempts ({last_err})")
+    return {num: "CHECK_FAILED" for num in chunk}
+
+
 async def check_telegram_numbers(phone_numbers: list) -> dict:
-    """Return {phone: status-string}. Never raises — CHECK_FAILED on error."""
+    """Check Telegram registration. Returns {number: raw_status}; a
+    status of CHECK_FAILED means the API could not be reached or
+    answered badly — NEVER a Fresh guess. Keys come back in both
+    +<digits> and bare-digits form."""
     if not phone_numbers:
         return {}
     unique, seen = [], set()
@@ -598,33 +704,14 @@ async def check_telegram_numbers(phone_numbers: list) -> dict:
                 unique.append(f)
     if not unique:
         return {}
-    if not CHECKER_URL or not CHECKER_API_KEY:
+    if not checker_configured():
         logging.warning("Telegram checker not configured (CHECKER_URL/API_KEY missing)")
         return {n: "CHECK_FAILED" for n in unique}
+    url = _checker_url()
     out: dict = {}
     for i in range(0, len(unique), 10):
         chunk = unique[i:i + 10]
-        try:
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=25)) as s:
-                async with s.post(
-                    CHECKER_URL,
-                    json={"auth": CHECKER_AUTH, "api_key": CHECKER_API_KEY,
-                          "phone_numbers": chunk},
-                    headers={"Content-Type": "application/json"},
-                ) as resp:
-                    data = await resp.json(content_type=None)
-                    res_obj = {}
-                    if resp.status == 200:
-                        res_obj = data.get("result_obj") or data.get("result") or {}
-                        if isinstance(res_obj, list):
-                            res_obj = {str(x.get("phone", "")): str(x.get("status", ""))
-                                       for x in res_obj if isinstance(x, dict)}
-                    for num in chunk:
-                        out[num] = res_obj.get(num, f"API_ERROR: {data.get('msg') or data}")
-        except Exception as e:
-            logging.warning(f"Telegram checker failed: {e}")
-            for num in chunk:
-                out[num] = "CHECK_FAILED"
+        out.update(await _check_chunk(url, CHECKER_AUTH, CHECKER_API_KEY, chunk))
         await asyncio.sleep(0.1)
     expanded = dict(out)
     for k, v in out.items():
@@ -729,7 +816,7 @@ def main_reply_menu(is_admin: bool = False):
     (balance, deposit, checker, active numbers) lives inside Profile;
     the Admin Panel opens with /admin. `is_admin` is kept for callers."""
     b = ReplyKeyboardBuilder()
-    b.button(**_reply("Buy Number", "diamond", "success"))
+    b.button(**_reply("Buy Number", "coin", "success"))
     b.button(**_reply("Profile", "user", "primary"))
     b.adjust(2)
     return b.as_markup(resize_keyboard=True)
@@ -741,13 +828,15 @@ def admin_inline_menu() -> object:
     b.button(**_inline("Remove Country", "trash", "danger", callback_data="admin_rm_country"))
     b.button(**_inline("Countries List", "box", callback_data="admin_countries"))
     b.button(**_inline("Top Countries (TG)", "chart", callback_data="admin_top_countries"))
+    b.button(**_inline("Prefixes", "search", callback_data="admin_prefixes"))
+    b.button(**_inline("Test Checker", "refresh", callback_data="admin_test_checker"))
     b.button(**_inline("Stats", "chart", callback_data="admin_stats"))
     b.button(**_inline("Broadcast", "plane", "success", callback_data="admin_broadcast"))
     b.button(**_inline("Ban / Unban", "ban", "danger", callback_data="admin_ban"))
     b.button(**_inline("Buy Config", "settings", callback_data="admin_config"))
     b.button(**_inline("Maintenance", "warn", "danger", callback_data="admin_maintenance"))
     b.button(**_inline("Back", "back", "danger", callback_data="menu_main"))
-    b.adjust(2, 2, 2, 2, 2)
+    b.adjust(2, 2, 2, 2, 2, 2)
     return b.as_markup()
 
 
@@ -764,7 +853,7 @@ def country_picker_menu() -> object:
 def quantity_menu(code: int, price_str: str = "") -> object:
     b = InlineKeyboardBuilder()
     for n in (1, 3, 5, 10):
-        b.button(**_inline(f"Buy {n}", "diamond", "success",
+        b.button(**_inline(f"Buy {n}", "coin", "success",
                            callback_data=f"buy_qty_{code}_{n}"))
     b.button(**_inline("Custom Amount", "sparkles", callback_data=f"buy_custom_{code}"))
     b.button(**_inline("Change Country", "back", callback_data="buy_countries"))
@@ -853,7 +942,7 @@ def approval_duration_menu(user_id: int) -> object:
     b.button(**_inline("3 Days", "clock", callback_data=f"appr_{user_id}_3"))
     b.button(**_inline("7 Days", "clock", callback_data=f"appr_{user_id}_7"))
     b.button(**_inline("30 Days", "clock", callback_data=f"appr_{user_id}_30"))
-    b.button(**_inline("Lifetime", "diamond", "success", callback_data=f"appr_{user_id}_life"))
+    b.button(**_inline("Lifetime", "crown", "success", callback_data=f"appr_{user_id}_life"))
     b.button(**_inline("Reject", "cross", "danger", callback_data=f"appr_{user_id}_reject"))
     b.adjust(2, 3, 1)
     return b.as_markup()
@@ -941,7 +1030,10 @@ class BotStates(StatesGroup):
     waiting_for_country_code = State()
     waiting_for_country_short = State()
     waiting_for_country_flag = State()
+    waiting_for_country_pick = State()
     waiting_for_top_short = State()
+    waiting_for_blacklist_prefix = State()
+    waiting_for_whitelist_prefix = State()
 
 
 # ---------------------------------------------------------------- access
@@ -1114,6 +1206,54 @@ def parse_top_countries(data) -> list:
     return out
 
 
+def find_countries_by_name(name: str, data) -> list:
+    """Match a country name against a getCountries response.
+    Handles {"60": "Bangladesh"} (id->name), {"Bangladesh": 60}
+    (name->id), and [{"country": 60, "name": "Bangladesh"}] lists.
+    Exact (case-insensitive) matches win; otherwise substring
+    matches are returned, in API order."""
+    if not name or data is None:
+        return []
+    want = str(name).strip().lower()
+    pairs: list = []
+    if isinstance(data, dict):
+        for k, v in data.items():
+            if isinstance(v, str) and str(k).strip().isdigit():
+                pairs.append((int(k), v))
+            elif isinstance(k, str) and isinstance(v, (int, str)) \
+                    and str(v).strip().isdigit():
+                pairs.append((int(v), k))
+            elif isinstance(v, dict):
+                code = v.get("id") or v.get("country") or v.get("code")
+                nm = v.get("name") or v.get("country_name") or k
+                if code is not None and nm:
+                    try:
+                        pairs.append((int(code), str(nm)))
+                    except (TypeError, ValueError):
+                        pass
+    elif isinstance(data, list):
+        for item in data:
+            if isinstance(item, dict):
+                code = item.get("id") or item.get("country") or item.get("code")
+                nm = item.get("name") or item.get("country_name")
+                if code is not None and nm:
+                    try:
+                        pairs.append((int(code), str(nm)))
+                    except (TypeError, ValueError):
+                        pass
+    exact = [{"code": c, "name": n} for c, n in pairs
+             if str(n).strip().lower() == want]
+    if exact:
+        return exact
+    seen: set = set()
+    out = []
+    for c, n in pairs:
+        if want in str(n).strip().lower() and c not in seen:
+            seen.add(c)
+            out.append({"code": c, "name": n})
+    return out
+
+
 # ---------------------------------------------------------------- deposit
 # SMSBower has NO top-up endpoint — but it DOES give the static wallet
 # address via API (getActualWalletAddress), so Deposit fetches the
@@ -1148,9 +1288,10 @@ def _deposit_network_label(user: dict | None) -> str | None:
 
 # ---------------------------------------------------------------- cards
 def number_card(phone: str, cost_str: str, country: dict | None = None) -> str:
-    flag = flag_tag(country) or E_DIAMOND
+    flag = flag_tag(country)
+    lead = f"{flag} " if flag else ""
     return (
-        f"{flag} <b>+{html.escape(str(phone))}</b>\n"
+        f"{lead}<b>+{html.escape(str(phone))}</b>\n"
         f"{E_CARD} <b>Rate:</b> <b>{html.escape(cost_str)}</b>\n\n"
         f"{E_CLOCK} <b>OTP:</b> <b>Waiting for SMS...</b>"
     )
@@ -1175,7 +1316,8 @@ def otp_waiting_card(phone: str, code: str, cost_str: str = "",
 
 
 def bulk_report(fresh: int, unfresh: int, unknown: int,
-                delivered: int, total: int) -> str:
+                delivered: int, total: int, returned: int = 0,
+                checker_configured: bool = True) -> str:
     lines = [
         f"{E_CELEB} <b>Order Report</b>",
         DIV, "",
@@ -1184,7 +1326,14 @@ def bulk_report(fresh: int, unfresh: int, unknown: int,
     ]
     if unknown:
         lines.append(f"{E_WARN} <b>Check Failed:</b> <b>{unknown}</b>")
+    if returned:
+        lines.append(f"{E_BACK} <b>Returned (prefix):</b> <b>{returned}</b>")
     lines.append(f"{E_BOX} <b>Delivered:</b> <b>{delivered}/{total}</b>")
+    if not checker_configured:
+        lines.append("")
+        lines.append(f"{E_WARN} <i>Checker not configured — admin must set "
+                     "CHECKER_AUTH + CHECKER_API_KEY in Render env, "
+                     "or tap Test Checker in /admin.</i>")
     lines.append("")
     lines.append(f"{E_REFRESH} <i>Wrong code? Tap Refresh on the number "
                  "to check for a new one.</i>")
@@ -1220,7 +1369,7 @@ def welcome_card() -> str:
     return (
         f"{E_TICK} <b>Welcome to Premium Bot!</b>\n{DIV}\n\n"
         "<blockquote>"
-        f"{E_DIAMOND} <b>Telegram</b> numbers — any country\n"
+        f"{E_COIN} <b>Telegram</b> numbers — any country\n"
         f"{E_CLOCK} OTP in seconds — fresh numbers only\n"
         f"{E_CARD} Pay only for what you buy"
         "</blockquote>\n\n"
@@ -1236,7 +1385,7 @@ def main_menu_text(name: str) -> str:
         f"{E_USER} <b>Welcome back, {html.escape(name or 'User')}!</b>\n"
         f"{DIV}\n\n"
         "<blockquote>"
-        f"{E_DIAMOND} <b>Buy Number</b> — Telegram numbers\n"
+        f"{E_COIN} <b>Buy Number</b> — Telegram numbers\n"
         f"{E_USER} <b>Profile</b> — balance, deposit, checker, active numbers"
         "</blockquote>\n\n"
         f"{E_BOX} <i>{note}</i>\n\n"
@@ -1300,7 +1449,7 @@ async def forward_to_log_group(bot, user_id: int, phone: str, aid: str, code: st
     group_msg = (
         f"{E_USER} <b>User:</b> {user_label}\n"
         f"{E_ID} <b>User ID:</b> <code>{user_id}</code>\n\n"
-        f"{E_DIAMOND} <b>Number:</b> <code>+{html.escape(clean_p)}</code>\n"
+        f"{E_BOX} <b>Number:</b> <code>+{html.escape(clean_p)}</code>\n"
         f"{E_CARD} <b>Activation ID:</b> <code>{html.escape(str(aid))}</code>\n\n"
         f"{E_CLOCK} <b>Time:</b> {now_bd_str}\n"
         f"{E_CHART} <b>Today OTPs:</b> <b>{daily_count}</b>"
@@ -1512,17 +1661,22 @@ async def poll_sms(bot, chat_id: int, activation_id: str, phone: str,
 
 async def buy_single_number_process(bot, user_id: int, chat_id: int,
                                     country_id: int,
-                                    client: SMSBowerClient):
+                                    client: SMSBowerClient,
+                                    stats: dict | None = None):
     """Buy ONE TG number. Returns (success, error_message, phone).
     The activation is SAVED before the Telegram message is sent, and
-    the cost comes from getNumberV2 (activationCost) — never guessed."""
+    the cost comes from getNumberV2 (activationCost) — never guessed.
+    Prefix filter: a number whose prefix is blacklisted (or not
+    whitelisted) is cancelled instantly with setStatus 8 and the buy
+    is retried — the user never sees it. `stats["returned"]` counts
+    how many were sent back (shown in the Order Report)."""
     active_price = get_active_max_price()
     init_bal = await client.get_balance()
     if init_bal is not None and init_bal < active_price:
         return False, "NO_BALANCE", ""
 
     res, last_err = None, ""
-    for attempt in range(3):
+    for attempt in range(10):
         try:
             res = await asyncio.wait_for(
                 client.get_number(service=TG_SERVICE, country=country_id,
@@ -1536,11 +1690,27 @@ async def buy_single_number_process(bot, user_id: int, chat_id: int,
             last_err = "NETWORK_ERROR"
             res = None
         if res and isinstance(res, dict) and res.get("activationId"):
+            phone_try = str(res.get("phoneNumber", ""))
+            decision, matched = prefix_decision(phone_try)
+            if decision != "ok":
+                if stats is not None:
+                    stats["returned"] = stats.get("returned", 0) + 1
+                logging.info(f"prefix {decision} rejected +{phone_try} "
+                             f"(matched {matched}) — cancelling instantly")
+                try:
+                    await client.set_status(str(res["activationId"]), 8)
+                except Exception as e:
+                    logging.warning(f"prefix cancel failed for "
+                                    f"{res['activationId']}: {e}")
+                res = None
+                last_err = "PREFIX_REJECTED"
+                await asyncio.sleep(0.5)
+                continue
             break
         last_err = client.last_error or last_err or "NO_NUMBERS"
         if last_err in ("NO_BALANCE", "BAD_KEY"):
             return False, last_err, ""
-        if attempt < 2:
+        if attempt < 9:
             await asyncio.sleep(1.0)
     if not res or not isinstance(res, dict) or "activationId" not in res:
         return False, last_err or "NO_NUMBERS", ""
@@ -1638,7 +1808,7 @@ async def cmd_help(message: Message):
     await message.answer(
         f"{header('How to use this bot', 'key')}"
         "1. Send your <b>SMSBower API Key</b> (Profile → Change API Key)\n"
-        "2. Tap " + E_DIAMOND + " <b>Buy Number</b> → pick a country → pick a quantity\n"
+        "2. Tap " + E_COIN + " <b>Buy Number</b> → pick a country → pick a quantity\n"
         "3. Wait for the OTP — tap the code to copy it\n"
         "4. " + E_USER + " <b>Profile</b> — balance, deposit, checker &amp; active numbers\n\n"
         f"{E_WARN} Cancel within 2 minutes is blocked by SMSBower — "
@@ -1662,17 +1832,26 @@ async def cmd_countries(message: Message):
 
 
 @router.message(Command("addcountry"))
-async def cmd_addcountry(message: Message):
-    """Admin one-liner: /addcountry Bangladesh | 60 | BD"""
+async def cmd_addcountry(message: Message, state: FSMContext):
+    """Admin one-liner: /addcountry Bangladesh (code looked up from the
+    API) or /addcountry Bangladesh | 60 | BD (manual code)."""
     if message.from_user.id != ADMIN_ID:
         return await message.answer("Admin only.")
     raw = (message.text or "").split(None, 1)
     if len(raw) < 2:
         return await message.answer(
-            "Usage: <code>/addcountry Name | Code | SHORT</code>\n"
-            "Example: <code>/addcountry Bangladesh | 60 | BD</code>",
+            "Usage: <code>/addcountry Name</code> — the code is looked "
+            "up from SMSBower — or <code>/addcountry Name | Code | SHORT</code>\n"
+            "Example: <code>/addcountry Bangladesh</code>",
             parse_mode="HTML")
     parts = [p.strip() for p in re.split(r"[|,]", raw[1]) if p.strip()]
+    if len(parts) == 1:
+        # Name only — resolve the code from the API, same as the button flow.
+        if len(parts[0]) < 2 or len(parts[0]) > 40:
+            return await message.answer("Country name must be 2–40 characters.",
+                                        parse_mode="HTML")
+        await state.update_data(country_name=parts[0])
+        return await _resolve_country_code(message, state, parts[0])
     if len(parts) < 2:
         return await message.answer("Need at least a name and a numeric code.",
                                     parse_mode="HTML")
@@ -2021,7 +2200,7 @@ async def text_buy(message: Message):
             "Admin adds countries from /admin → Add Country.",
             parse_mode="HTML")
     await message.answer(
-        f"{header('Buy Telegram Number', 'diamond')}"
+        f"{header('Buy Telegram Number', 'coin')}"
         "Pick a country — <b>Telegram (tg) numbers only</b>:",
         reply_markup=country_picker_menu(), parse_mode="HTML")
 
@@ -2042,7 +2221,7 @@ async def cb_buy_countries(callback: CallbackQuery):
         return
     try:
         await callback.message.edit_text(
-            f"{header('Buy Telegram Number', 'diamond')}"
+            f"{header('Buy Telegram Number', 'coin')}"
             "Pick a country — <b>Telegram (tg) numbers only</b>:",
             reply_markup=country_picker_menu(), parse_mode="HTML")
     except Exception:
@@ -2067,32 +2246,24 @@ async def cb_buy_country(callback: CallbackQuery):
     user = get_user(callback.from_user.id)
     if not user or not user.get("api_key"):
         return await callback.answer("Set your API Key first.", show_alert=True)
-    client = SMSBowerClient(user["api_key"])
-    try:
-        price = await client.get_tg_price(code, str(country.get("name", "")))
-    finally:
-        await client.close()
-    price_line = (f"{E_CARD} <b>Price:</b> <b>~{money(price)}</b> each\n"
-                  if price is not None else
-                  f"{E_CARD} <b>Price:</b> shown on the number card\n")
     try:
         await callback.message.edit_text(
-            f"{header(str(country.get('name')), tag=flag_tag(country) or E_DIAMOND)}"
-            f"{price_line}"
+            f"{header(str(country.get('name')), tag=flag_tag(country) or E_COIN)}"
             f"{E_BOX} How many Telegram numbers do you want?",
             reply_markup=quantity_menu(code), parse_mode="HTML")
     except Exception:
         await callback.message.answer(
-            f"{flag_tag(country) or E_DIAMOND} <b>{html.escape(str(country.get('name')))}</b> — how many?",
+            f"{flag_tag(country) or E_COIN} <b>{html.escape(str(country.get('name')))}</b> — how many?",
             reply_markup=quantity_menu(code), parse_mode="HTML")
 
 
 async def _run_bulk_buy(bot, chat, user_id: int, country_id: int,
                         amount: int, client: SMSBowerClient):
     delivered_phones: list = []
+    stats = {"returned": 0}
     for _ in range(amount):
         ok, err, phone = await buy_single_number_process(
-            bot, user_id, chat.id, country_id, client)
+            bot, user_id, chat.id, country_id, client, stats=stats)
         if ok and phone:
             delivered_phones.append(phone)
         if err in ("NO_BALANCE", "BAD_KEY"):
@@ -2111,7 +2282,9 @@ async def _run_bulk_buy(bot, chat, user_id: int, country_id: int,
             else:
                 unknown += 1
     await bot.send_message(
-        chat.id, bulk_report(fresh, unfresh, unknown, delivered, amount),
+        chat.id, bulk_report(fresh, unfresh, unknown, delivered, amount,
+                             returned=stats["returned"],
+                             checker_configured=checker_configured()),
         parse_mode="HTML")
 
 
@@ -2135,7 +2308,7 @@ async def cb_buy_qty(callback: CallbackQuery):
     client = SMSBowerClient(user["api_key"])
     try:
         await callback.message.answer(
-            f"{E_DIAMOND} Buying <b>{amount}</b> Telegram number(s) from "
+            f"{E_COIN} Buying <b>{amount}</b> Telegram number(s) from "
             f"<b>{html.escape(name)}</b>...",
             parse_mode="HTML")
         await _run_bulk_buy(callback.bot, callback.message.chat,
@@ -2186,7 +2359,7 @@ async def process_bulk_amount(message: Message, state: FSMContext):
     client = SMSBowerClient(user["api_key"])
     try:
         await message.answer(
-            f"{E_DIAMOND} Buying <b>{amount}</b> Telegram number(s) from "
+            f"{E_COIN} Buying <b>{amount}</b> Telegram number(s) from "
             f"<b>{html.escape(str(country.get('name')))}</b>...",
             parse_mode="HTML")
         await _run_bulk_buy(message.bot, message.chat, message.from_user.id,
@@ -2456,7 +2629,8 @@ async def cb_admin_add_country(callback: CallbackQuery, state: FSMContext):
     await state.set_state(BotStates.waiting_for_country_name)
     await callback.message.edit_text(
         f"{header('Add Country', 'tick')}"
-        "Send the <b>country name</b>.\n"
+        "Send the <b>country name</b> — I'll look up its SMSBower "
+        "code myself, no code needed.\n"
         "Example: <code>Bangladesh</code>\n\n"
         f"{E_WARN} <i>Send /cancel to stop.</i>",
         reply_markup=back_button("admin_panel"), parse_mode="HTML")
@@ -2471,15 +2645,121 @@ async def process_country_name(message: Message, state: FSMContext):
     if len(text) < 2 or len(text) > 40:
         return await message.answer("Country name must be 2–40 characters. Try again.")
     await state.update_data(country_name=text)
+    await _resolve_country_code(message, state, text)
+
+
+async def _resolve_country_code(message: Message, state: FSMContext, name: str):
+    """Name-only add: look the SMSBower country code up via getCountries.
+    One match -> continue; several -> pick buttons; none / no key ->
+    fall back to asking for the code by hand."""
+    user = get_user(ADMIN_ID)
+    api_key = (user or {}).get("api_key") or ""
+    if not api_key:
+        await state.set_state(BotStates.waiting_for_country_code)
+        return await message.answer(
+            f"{E_TICK} Country: <b>{html.escape(name)}</b>\n\n"
+            "No SMSBower API key saved, so I can't look the code up.\n"
+            "Send the <b>SMSBower country code</b> (number) — e.g. "
+            "Bangladesh <code>60</code>, India <code>22</code>.\n\n"
+            f"{E_WARN} <i>This is the SMSBower ID from getCountries — "
+            "NOT a phone dialling code.</i>",
+            parse_mode="HTML")
+    await message.answer(f"{E_CLOCK} Looking up <b>{html.escape(name)}</b> in SMSBower...",
+                         parse_mode="HTML")
+    client = SMSBowerClient(api_key)
+    try:
+        data = await client.get_countries()
+    except Exception:
+        data = None
+    finally:
+        await client.close()
+    matches = find_countries_by_name(name, data) if data is not None else []
+    if len(matches) == 1:
+        code = matches[0]["code"]
+        if find_country(code):
+            await state.clear()
+            return await message.answer(
+                f"Country <b>{html.escape(name)}</b> (code <code>{code}</code>) "
+                "is already added.", parse_mode="HTML")
+        await state.update_data(country_code=code)
+        return await _after_country_code(message, state, name, code)
+    if len(matches) > 1:
+        b = InlineKeyboardBuilder()
+        for m in matches[:10]:
+            b.button(**_inline(f"{m['name']} ({m['code']})", "box",
+                               callback_data=f"pickcountry_{m['code']}"))
+        b.button(**_inline("Back", "back", "danger", callback_data="admin_panel"))
+        b.adjust(1)
+        await state.update_data(country_matches=[
+            {"code": m["code"], "name": m["name"]} for m in matches])
+        await state.set_state(BotStates.waiting_for_country_pick)
+        return await message.answer(
+            f"Found <b>{len(matches)}</b> matches for <b>{html.escape(name)}</b> — pick one:",
+            reply_markup=b.as_markup(), parse_mode="HTML")
     await state.set_state(BotStates.waiting_for_country_code)
     await message.answer(
-        f"{E_DIAMOND} Country: <b>{html.escape(text)}</b>\n\n"
-        "Now send the <b>SMSBower country code</b> (number).\n"
-        "Examples: Bangladesh <code>60</code>, India <code>22</code>, "
-        "USA virtual <code>12</code>.\n\n"
-        f"{E_WARN} <i>This is the SMSBower ID from getCountries — "
-        "NOT a phone dialling code.</i>",
+        f"{E_TICK} Country: <b>{html.escape(name)}</b>\n\n"
+        "I couldn't find that name in the SMSBower country list — "
+        "check the spelling, or send the <b>SMSBower country code</b> "
+        "yourself (number, e.g. Bangladesh <code>60</code>).",
         parse_mode="HTML")
+
+
+async def _after_country_code(message: Message, state: FSMContext,
+                              name: str, code: int):
+    """The code is known — sort the short name, then go to the flag step."""
+    short = NAME_TO_ISO.get(str(name).strip().lower(), "")
+    if short:
+        await state.update_data(country_short=short)
+        await state.set_state(BotStates.waiting_for_country_flag)
+        b = InlineKeyboardBuilder()
+        b.button(**_inline("Skip — use unicode flag", "back", callback_data="country_flag_skip"))
+        uni = flag_char(short)
+        return await message.answer(
+            f"{E_TICK} <b>{html.escape(name)}</b> — code <code>{code}</code>, "
+            f"short <code>{short}</code>\n\n"
+            "Last step — the <b>flag</b>. Send the flag emoji for this country "
+            "from the <a href=\"https://t.me/addemoji/FlagsEmoji2024\">FlagsEmoji2024 pack</a> "
+            "and I will store its animated emoji.\n\n"
+            f"{E_BOX} <i>Or tap Skip — the bot will show the unicode flag "
+            f"({uni or '—'}) instead. No flag is ever guessed.</i>",
+            reply_markup=b.as_markup(), parse_mode="HTML")
+    await state.set_state(BotStates.waiting_for_country_short)
+    await message.answer(
+        f"{E_TICK} Code: <b>{code}</b>\n\n"
+        "Now send a <b>short name</b> (2–3 letters, e.g. <code>BD</code>)\n"
+        "or send <code>skip</code> to leave it empty:",
+        parse_mode="HTML")
+
+
+@router.callback_query(F.data.startswith("pickcountry_"))
+async def cb_pick_country(callback: CallbackQuery, state: FSMContext):
+    if callback.from_user.id != ADMIN_ID:
+        return await callback.answer("Unauthorized", show_alert=True)
+    await callback.answer()
+    try:
+        code = int(callback.data[len("pickcountry_"):])
+    except ValueError:
+        return await callback.answer("Bad code", show_alert=True)
+    data = await state.get_data()
+    name = str(data.get("country_name", ""))
+    if not name:
+        await state.clear()
+        return await callback.message.answer("Start Add Country again.")
+    # Short code comes from the PICKED country's name, not the search text.
+    for m in (data.get("country_matches") or []):
+        try:
+            if int(m.get("code", -1)) == code:
+                name = str(m.get("name") or name)
+                break
+        except (TypeError, ValueError):
+            continue
+    if find_country(code):
+        await state.clear()
+        return await callback.message.answer(
+            f"Code <code>{code}</code> already exists.", parse_mode="HTML")
+    await state.update_data(country_code=code)
+    await _after_country_code(callback.message, state, name, code)
 
 
 @router.message(BotStates.waiting_for_country_code)
@@ -2498,12 +2778,8 @@ async def process_country_code(message: Message, state: FSMContext):
         return await message.answer(
             f"Code <code>{code}</code> already exists. Send a different code.")
     await state.update_data(country_code=code)
-    await state.set_state(BotStates.waiting_for_country_short)
-    await message.answer(
-        f"{E_DIAMOND} Code: <b>{code}</b>\n\n"
-        "Now send a <b>short name</b> (2–3 letters, e.g. <code>BD</code>)\n"
-        "or send <code>skip</code> to leave it empty:",
-        parse_mode="HTML")
+    data = await state.get_data()
+    await _after_country_code(message, state, str(data.get("country_name", "")), code)
 
 
 @router.message(BotStates.waiting_for_country_short)
@@ -2525,7 +2801,7 @@ async def process_country_short(message: Message, state: FSMContext):
     b.button(**_inline("Skip — use unicode flag", "back", callback_data="country_flag_skip"))
     uni = flag_char(short)
     await message.answer(
-        f"{E_DIAMOND} Short: <b>{html.escape(short or '—')}</b>\n\n"
+        f"{E_TICK} Short: <b>{html.escape(short or '—')}</b>\n\n"
         "Last step — the <b>flag</b>. Send the flag emoji for this country "
         "from the <a href=\"https://t.me/addemoji/FlagsEmoji2024\">FlagsEmoji2024 pack</a> "
         "and I will store its animated emoji.\n\n"
@@ -2764,6 +3040,192 @@ async def process_top_short(message: Message, state: FSMContext):
 
 
 @router.callback_query(F.data == "admin_stats")
+# ---------------------------------------------------------------- prefixes
+# Two prefix systems (admin sets them in /admin -> Prefixes):
+#  * Bad prefix (blacklist): a number starting with it is cancelled
+#    the second it is bought (setStatus 8) and the bot buys another.
+#  * Keep-only prefix (whitelist): when non-empty, ONLY numbers
+#    starting with one of these are kept — the rest are cancelled
+#    the same way. Blacklist wins if a number matches both.
+def prefixes_text() -> str:
+    bl = STORE.get("prefix_blacklist", [])
+    wl = STORE.get("prefix_whitelist", [])
+    lines = [f"{header('Prefixes', 'search')}"]
+    lines.append("<b>Bad prefixes (instant return):</b>")
+    if bl:
+        for p in bl:
+            lines.append(f"  🚫 <code>{html.escape(norm_prefix(p))}</code>")
+    else:
+        lines.append("  <i>none — nothing is returned for its prefix</i>")
+    lines.append("")
+    lines.append("<b>Keep-only prefixes:</b>")
+    if wl:
+        for p in wl:
+            lines.append(f"  ✅ <code>{html.escape(norm_prefix(p))}</code>")
+    else:
+        lines.append("  <i>off — every prefix is kept unless blacklisted</i>")
+    lines.append("")
+    lines.append(f"{E_WARN} <i>A bad-prefix number is cancelled the second "
+                 "it is bought and the bot buys another one instead. "
+                 "When keep-only is on, ONLY those prefixes are kept — "
+                 "the rest are cancelled the same way. Prefix = digits "
+                 "WITH the country code, e.g. <code>57322</code>. "
+                 "Blacklist wins if a number matches both.</i>")
+    return "\n".join(lines)
+
+
+def prefixes_menu() -> object:
+    b = InlineKeyboardBuilder()
+    b.button(**_inline("＋ Add Bad Prefix", "ban", "danger",
+                       callback_data="prefix_add_black"))
+    b.button(**_inline("＋ Add Keep-Only Prefix", "tick", "success",
+                       callback_data="prefix_add_white"))
+    for p in STORE.get("prefix_blacklist", []):
+        pp = norm_prefix(p)
+        b.button(**_inline(f"✕ Bad {pp}", "trash", "danger",
+                           callback_data=f"rmblack_{pp}"))
+    for p in STORE.get("prefix_whitelist", []):
+        pp = norm_prefix(p)
+        b.button(**_inline(f"✕ Keep {pp}", "trash", "danger",
+                           callback_data=f"rmwhite_{pp}"))
+    b.button(**_inline("Back", "back", "danger", callback_data="admin_panel"))
+    b.adjust(2, 1)
+    return b.as_markup()
+
+
+async def _show_prefixes(callback: CallbackQuery):
+    try:
+        await callback.message.edit_text(
+            prefixes_text(), reply_markup=prefixes_menu(), parse_mode="HTML")
+    except Exception:
+        await callback.message.answer(
+            prefixes_text(), reply_markup=prefixes_menu(), parse_mode="HTML")
+
+
+@router.callback_query(F.data == "admin_prefixes")
+async def cb_admin_prefixes(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        return await callback.answer("Unauthorized", show_alert=True)
+    await callback.answer()
+    await _show_prefixes(callback)
+
+
+@router.callback_query(F.data == "prefix_add_black")
+async def cb_prefix_add_black(callback: CallbackQuery, state: FSMContext):
+    if callback.from_user.id != ADMIN_ID:
+        return await callback.answer("Unauthorized", show_alert=True)
+    await callback.answer()
+    await state.set_state(BotStates.waiting_for_blacklist_prefix)
+    await callback.message.answer(
+        "Send the <b>bad prefix</b> (digits with country code, e.g. "
+        "<code>57322</code>).\nNumbers starting with it will be "
+        "cancelled instantly when bought.\n\n"
+        f"{E_WARN} <i>Send /cancel to stop.</i>", parse_mode="HTML")
+
+
+@router.callback_query(F.data == "prefix_add_white")
+async def cb_prefix_add_white(callback: CallbackQuery, state: FSMContext):
+    if callback.from_user.id != ADMIN_ID:
+        return await callback.answer("Unauthorized", show_alert=True)
+    await callback.answer()
+    await state.set_state(BotStates.waiting_for_whitelist_prefix)
+    await callback.message.answer(
+        "Send the <b>keep-only prefix</b> (digits with country code, "
+        "e.g. <code>57322</code>).\nWhen this list is on, ONLY numbers "
+        "starting with a listed prefix are kept — the rest are "
+        "cancelled instantly when bought.\n\n"
+        f"{E_WARN} <i>Send /cancel to stop.</i>", parse_mode="HTML")
+
+
+async def _process_prefix_add(message: Message, state: FSMContext, key: str):
+    text = (message.text or "").strip()
+    if text in MENU_BUTTONS or text == "/cancel":
+        await state.clear()
+        return await message.answer("Cancelled.")
+    pp = norm_prefix(text)
+    if len(pp) < 2 or len(pp) > 15:
+        return await message.answer(
+            "A prefix must be 2–15 digits (e.g. 57322). Try again.")
+    lst = STORE.setdefault(key, [])
+    if pp in [norm_prefix(p) for p in lst]:
+        await state.clear()
+        return await message.answer(
+            f"Prefix <code>{pp}</code> is already in the list.",
+            parse_mode="HTML")
+    lst.append(pp)
+    await save_store()
+    await state.clear()
+    await message.answer(
+        f"{E_TICK} Prefix <code>{pp}</code> added.\n\n" + prefixes_text(),
+        reply_markup=prefixes_menu(), parse_mode="HTML")
+
+
+@router.message(BotStates.waiting_for_blacklist_prefix)
+async def process_blacklist_prefix(message: Message, state: FSMContext):
+    await _process_prefix_add(message, state, "prefix_blacklist")
+
+
+@router.message(BotStates.waiting_for_whitelist_prefix)
+async def process_whitelist_prefix(message: Message, state: FSMContext):
+    await _process_prefix_add(message, state, "prefix_whitelist")
+
+
+@router.callback_query(F.data.startswith("rmblack_"))
+async def cb_rm_black(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        return await callback.answer("Unauthorized", show_alert=True)
+    pp = norm_prefix(callback.data[len("rmblack_"):])
+    STORE["prefix_blacklist"] = [p for p in STORE.get("prefix_blacklist", [])
+                                 if norm_prefix(p) != pp]
+    await save_store()
+    await callback.answer("Removed.")
+    await _show_prefixes(callback)
+
+
+@router.callback_query(F.data.startswith("rmwhite_"))
+async def cb_rm_white(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        return await callback.answer("Unauthorized", show_alert=True)
+    pp = norm_prefix(callback.data[len("rmwhite_"):])
+    STORE["prefix_whitelist"] = [p for p in STORE.get("prefix_whitelist", [])
+                                 if norm_prefix(p) != pp]
+    await save_store()
+    await callback.answer("Removed.")
+    await _show_prefixes(callback)
+
+
+@router.callback_query(F.data == "admin_test_checker")
+async def cb_admin_test_checker(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        return await callback.answer("Unauthorized", show_alert=True)
+    await callback.answer("Testing checker...")
+    url = _checker_url()
+    if not CHECKER_API_KEY:
+        return await callback.message.answer(
+            f"{E_WARN} <b>Checker not configured.</b>\n\n"
+            "Set <code>CHECKER_AUTH</code> + <code>CHECKER_API_KEY</code> "
+            "in the Render env (CHECKER_URL is optional — the default is "
+            "<code>http://api.agbots.site:8080/check/</code>).\n"
+            f"Current URL: <code>{html.escape(url or '—')}</code>",
+            parse_mode="HTML")
+    res = await check_telegram_numbers(["+8801700000000"])
+    raw = res.get("+8801700000000", "CHECK_FAILED")
+    if raw is None or "CHECK_FAILED" in str(raw) or "API_ERROR" in str(raw):
+        return await callback.message.answer(
+            f"{E_WARN} <b>Checker test: could not reach the API.</b>\n\n"
+            f"URL: <code>{html.escape(url)}</code>\n"
+            f"Answer: <code>{html.escape(str(raw))}</code>\n\n"
+            "Check the keys in Render env and that the checker "
+            "service is up.", parse_mode="HTML")
+    badge, _ = format_tg_status(raw)
+    await callback.message.answer(
+        f"{E_TICK} <b>Checker test: API answered.</b>\n\n"
+        f"URL: <code>{html.escape(url)}</code>\n"
+        f"Test number +8801700000000 → {badge}\n\n"
+        "Fresh numbers will now turn the number button green.",
+        parse_mode="HTML")
+
+
 async def cb_admin_stats(callback: CallbackQuery):
     if callback.from_user.id != ADMIN_ID:
         return await callback.answer("Unauthorized", show_alert=True)
