@@ -1,136 +1,3 @@
-"""
-bot.py — SMSBower MAX bot (single file, TG numbers only).
-========================================================
-Everything in ONE file: SMSBower client + Telegram checker +
-JSON store + handlers + webhook server. Only bot.py +
-requirements.txt + countries.json are needed to run it.
-
-v7 (2026-12-05): Prefixes combo screen rebuilt. The /admin ->
-Prefixes screen now shows BOTH systems on one screen (bad-prefix
-instant return + keep-only) with their lists, counts and ON/OFF
-status, all on inline buttons: Add Bad, Add Keep-Only, Test a
-Number, per-prefix X remove, Clear Bad / Clear Keep-Only. The add
-flow is smart: a prefix that doesn't start with any country dial
-code (e.g. "322" instead of "57322") can never match a number, so
-the bot warns and offers the fixed versions built from the admin's
-added countries' dial codes (countries.json now carries "dial" for
-all 202 countries). Test a Number tells the admin exactly what the
-bot would do with any number (keep / return + why) before buying.
-Root causes of "prefix doesn't work" found by a real-dispatch test
-(test_prefix_dispatch.py feeds real Updates through a Dispatcher):
-the v3 buttons themselves were fine — the usual causes are (1) a
-prefix typed without the country code at the front, and (2) a
-redeploy wiping data.json, which also wipes the prefix lists.
-The combo screen now says both plainly.
-
-v6 (2026-12-05): countries.json now carries ALL 202 countries
-(built from SMSBower's own public page smsbower.app/countries,
-whose embedded data has each country's "activate_org_code" — the
-same number getNumber takes; spot-checked against the API doc:
-Bangladesh 60, India 22, Bermuda 1003, Colombia 33). Name
-clean-ups: "Viet nam"->Vietnam, "Lao People`s"->Laos, "Cote
-d`Ivoire Ivory Coast"->Ivory Coast, "Korea"->South Korea,
-"United States (virtual)"->USA Virtual (short US, not the site's
-made-up "UV"); Gibraltar short GI, Niue NU. Russia (code 0) is NOT
-on the site page any more but stays in the file from the API doc.
-
-v5 (2026-12-05): Checker Keys inside the bot — /admin -> Checker Keys
-lets the admin set the checker auth + API key from Telegram; they are
-stored in data.json only (never in code or git), the key value is never
-shown back, and the bot tries to delete the message that carried it.
-Render env CHECKER_AUTH / CHECKER_API_KEY still wins over the stored
-ones and is the permanent place (a redeploy wipes data.json). The
-checker call itself is unchanged (http://api.agbots.site:8080/check/,
-auth+api_key, status "200", +/bare keys, 3 retries).
-
-v4 (2026-12-05): countries.json — the admin only types a name or a
-short (Bangladesh / BD) and the bot reads the SMSBower ID from the
-file, no API key and no code typing; anything not in the file falls
-back to the live getCountries lookup. Also fixed the REAL getCountries
-response shape: the doc's example uses "eng" for the country name, not
-"name" — the old matcher silently found nothing on the real API shape
-and fell back to asking for the code. The checker matches the proven
-checker call (http://api.agbots.site:8080/check/, auth+api_key,
-status "200", +number/number/bare-digits keys) plus 3 retries; the
-background recolour now waits 30s instead of 15s. NOTE: the checker
-still needs CHECKER_AUTH + CHECKER_API_KEY in Render env — without
-them every check is CHECK_FAILED by design, and Test Checker in
-/admin says so plainly.
-
-v2 (2026-12-05): NO pre-added countries — the store starts EMPTY and
-the admin adds every country (button flow or /addcountry). No country
-ID is hardcoded anywhere. Flags come from the FlagsEmoji2024 pack
-(t.me/addemoji/FlagsEmoji2024): when adding a country the admin may
-send that pack's flag emoji and the bot stores its real
-custom_emoji_id; otherwise the unicode flag built from the short code
-(BD -> 🇧🇩) is used. Main menu is only Buy Number + Profile (balance,
-deposit, checker and active numbers live inside Profile). /admin
-opens the Admin Panel. Admin Panel has Top Countries (TG) — live
-getTopCountriesByService with one-tap add.
-
-v3 (2026-12-05): checker FIXED — the API serves plain HTTP on :8080
-(no TLS), so the old https:// default failed every call with an SSL
-error and every number came back Check Failed; default is now http://
-and a mis-set https env URL is auto-fixed. Parsing now checks the
-API's "status":"200" and tries +number / number / bare-digits keys,
-with 3 retries per chunk. No price line on the quantity screen
-anymore (the real rate is on the number card). Add country by NAME
-only — the code is looked up from getCountries (pick buttons if
-several match). Prefix filters in /admin -> Prefixes: bad prefixes
-are cancelled instantly (setStatus 8) and replaced; keep-only
-prefixes keep ONLY those numbers. The diamond emoji is gone
-everywhere — Buy buttons use the coin icon now.
-
-SMSBower API (doc: https://smsbower.app/api/?page=client, read 2026-12-05):
-  Legacy stubs: GET https://smsbower.page/stubs/handler_api.php
-    ?api_key=...&action=getBalance            -> "ACCESS_BALANCE:100.5"
-    ?action=getNumberV2  (service, country)   -> JSON {activationId,
-      phoneNumber, activationCost, currency, countryCode,
-      activationOperator, activationTime, activationEndTime,
-      canGetAnotherSms}
-    ?action=getStatus    (id)                 -> "STATUS_WAIT_CODE" |
-      "STATUS_OK:'123456'" | "STATUS_WAIT_RETRY:<lastCode>" |
-      "STATUS_CANCEL"
-    ?action=setStatus    (id, status=1|3|6|8)  -> 1=ready, 3=resend,
-      6=finish, 8=cancel ("ACCESS_READY" / "ACCESS_RETRY_GET" /
-      "ACCESS_ACTIVATION" / "ACCESS_CANCEL", 409 = early-cancel
-      denied, <2 min)
-    ?action=getActiveActivations / getCountries /
-      getServicesList / getTopCountriesByService / getPricesV2 / V3
-    Errors as plain text: NO_NUMBERS, NO_BALANCE, BAD_KEY,
-    BAD_ACTION, BAD_SERVICE, BAD_COUNTRY, NO_ACTIVATION, BANNED.
-  Prices: action=getPrices (NOT deprecated here) -> JSON
-    {"<Country>": {"<Service>": {"cost": <Cost>, "count": <Count>}}};
-    getPricesV2/V3 give fuller lists (V3 is per-provider).
-    Static wallet (deposit!): GET
-    https://smsbower.page/api/payment/getActualWalletAddress
-    ?api_key=...&coin=usdt&network=tron -> {"wallet_address": "..."}
-  Webhook (SMSBower -> bot): POST JSON {activationId, code, text,
-    country, phoneFrom, service, receivedAt} — NO `action` field.
-    Must answer 200 fast (SMSBower retries after 1 min, then 5 min).
-    Webhook IP: 167.235.198.205 — whitelist it.
-  Telegram service code is ALWAYS "tg" in this bot — nothing else
-  can be bought. Country codes are SMSBower-internal numeric ids
-  (Bangladesh = 60, India = 22, USA virtual = 12, Russia = 0) —
-  NOT dialling codes. Admin adds more countries from Telegram.
-
-Telegram checker (api.agbots.site:8080):
-  POST /check/  {"auth","api_key","phone_numbers":[...]}
-  -> {"status":"200","result_obj":{phone: status}} where status is
-  Fresh / Registered / Banned / Locked / Failed. Needs env
-  CHECKER_URL / CHECKER_AUTH / CHECKER_API_KEY. If not set, the
-  checker reports CHECK_FAILED and the bot says so honestly —
-  it never guesses Fresh.
-
-Storage: NO database. One JSON file (data.json) next to bot.py,
-in-memory dict + asyncio lock + atomic save (temp + os.replace).
-Redeploy on Render wipes data.json (fresh filesystem per deploy)
-— same honest limit as the no-DB checker bot.
-
-Secrets: BOT_TOKEN / CHECKER_* come ONLY from env vars (Render >
-Environment). NEVER put a token in this file. ADMIN_ID defaults
-to 7266067201, overridable with env ADMIN_ID.
-"""
 import asyncio
 import html
 import json
@@ -154,6 +21,7 @@ from aiogram.types import (
     CopyTextButton,
     DisabledButton,
     InlineKeyboardButton,
+    InlineKeyboardMarkup,
     Message,
     ReplyKeyboardRemove,
 )
@@ -3233,11 +3101,38 @@ def _dial_for_country(code: int) -> str:
     return ""
 
 
+def _strip_custom_emoji(text: str) -> str:
+    """<tg-emoji emoji-id="...">X</tg-emoji> -> X (plain text).
+    Last-resort fallback when Telegram rejects a message — a single
+    bad custom-emoji ID kills the whole send, so the plain version
+    must still render."""
+    return re.sub(r"<tg-emoji[^>]*>(.*?)</tg-emoji>", r"\1", text, flags=re.S)
+
+
+def _plain_markup(markup) -> object:
+    """The same inline keyboard with every button's custom-emoji
+    icon removed (icon_custom_emoji_id is what Telegram validates
+    as a document — drop it and the buttons always render)."""
+    try:
+        rows = []
+        for row in markup.inline_keyboard:
+            new_row = []
+            for btn in row:
+                data = btn.model_dump(exclude_none=True)
+                data.pop("icon_custom_emoji_id", None)
+                data.pop("style", None)
+                new_row.append(InlineKeyboardButton(**data))
+            rows.append(new_row)
+        return InlineKeyboardMarkup(inline_keyboard=rows)
+    except Exception:
+        return markup
+
+
 def prefixes_text() -> str:
     """The combo screen: both prefix systems + their lists."""
     bl = STORE.get("prefix_blacklist", [])
     wl = STORE.get("prefix_whitelist", [])
-    lines = [f"{header('Prefixes', 'search')}"]
+    lines = [f"{header('Prefixes', 'settings')}"]
     lines.append(f"<b>🚫 Bad prefixes</b> — instant return: "
                  f"<b>{len(bl)}</b> {'🟢 ON' if bl else '⚪ off'}")
     if bl:
@@ -3297,12 +3192,21 @@ def prefixes_menu() -> object:
 
 
 async def _show_prefixes(callback: CallbackQuery):
+    text, markup = prefixes_text(), prefixes_menu()
     try:
         await callback.message.edit_text(
-            prefixes_text(), reply_markup=prefixes_menu(), parse_mode="HTML")
+            text, reply_markup=markup, parse_mode="HTML")
     except Exception:
-        await callback.message.answer(
-            prefixes_text(), reply_markup=prefixes_menu(), parse_mode="HTML")
+        try:
+            await callback.message.answer(
+                text, reply_markup=markup, parse_mode="HTML")
+        except Exception:
+            # A bad custom-emoji ID makes Telegram reject the whole
+            # message (DOCUMENT_INVALID) — retry with zero custom
+            # emoji anywhere, so the screen always shows up.
+            await callback.message.answer(
+                _strip_custom_emoji(text),
+                reply_markup=_plain_markup(markup), parse_mode="HTML")
 
 
 @router.callback_query(F.data == "admin_prefixes")
@@ -3386,10 +3290,12 @@ async def _process_prefix_add(message: Message, state: FSMContext,
         return await message.answer(
             f"Prefix <code>{pp}</code> is already in the list.",
             parse_mode="HTML")
-    if not _prefix_starts_with_dial(pp):
+    if _dial_codes() and not _prefix_starts_with_dial(pp):
         # Smart warning: numbers start with a country code, so this
         # prefix can never match — offer the fixed versions instead.
         # The state stays open, so typing another prefix just retries.
+        # (If countries.json has no dial codes at all — e.g. the old
+        # file — the warning is skipped and the prefix is added as-is.)
         dials = _relevant_dial_codes()
         dial_hint = (f"your countries' codes ({', '.join(dials[:6])})"
                      if STORE.get("countries") else "any country code")
