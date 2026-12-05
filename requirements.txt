@@ -1,0 +1,7 @@
+# Pinned on purpose.
+# CopyTextButton (tap-to-copy OTP / number buttons) does NOT exist in
+# aiogram 3.13 and older; icon_custom_emoji_id on buttons + style=
+# also need a modern aiogram. Tested with 3.34.0.
+aiogram==3.34.0
+aiohttp==3.12.15
+python-dotenv==1.0.1
